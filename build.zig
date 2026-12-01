@@ -18,6 +18,9 @@ pub fn build(b: *std.Build) void {
     // Mirrors the versions used by the `all` step below.
     if (target.result.os.tag == .linux and target.result.abi.isGnu() and target.query.glibc_version == null) {
         var q = target.query;
+        // A glibc version needs an explicit ABI (Zig 0.17 panics formatting the
+        // triple otherwise), e.g. for the native target on a Linux host.
+        q.abi = target.result.abi;
         q.glibc_version = if (target.result.cpu.arch == .riscv64)
             .{ .major = 2, .minor = 27, .patch = 0 } // RISC-V needs glibc 2.27+
         else
@@ -48,7 +51,7 @@ pub fn build(b: *std.Build) void {
 
     // Let `zig build run -- <args>` drive the CLI during development.
     const run_cli = b.addRunArtifact(cli);
-    if (b.args) |args| run_cli.addArgs(args);
+    run_cli.addPassthruArgs();
     const run_step = b.step("run", "Build and run the mqtt-log CLI");
     run_step.dependOn(&run_cli.step);
 
@@ -181,7 +184,7 @@ fn addCli(
 
 /// Build the plugin as a dynamic library against the given mosquitto headers.
 /// C sources, include paths and libc linking are configured on the module, as
-/// required by the Zig 0.16 build API.
+/// required by the Zig 0.17 build API.
 fn addPlugin(
     b: *std.Build,
     resolved_target: std.Build.ResolvedTarget,
