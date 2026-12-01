@@ -175,6 +175,7 @@ fn describeCriteria(ew: *std.Io.Writer, opts: options.Options) !void {
     if (opts.max_size) |v| try ew.print("    max-size: {d}\n", .{v});
     if (opts.payload_contains) |v| try ew.print("    payload-contains: {s}\n", .{v});
     if (opts.payload_matches_raw) |v| try ew.print("    payload-matches: {s}\n", .{v});
+    for (opts.wheres) |c| try ew.print("    where: {s}\n", .{c.raw});
     if (opts.reason) |v| try ew.print("    reason: {d}\n", .{v});
 }
 
@@ -285,12 +286,12 @@ fn render(w: *std.Io.Writer, gpa: std.mem.Allocator, opts: options.Options, view
             .text => try output.renderText(w, sa, obj, opts.fields),
             .list => try output.renderList(w, sa, obj, opts.fields),
             .ndjson => {
-                try output.renderJsonObject(w, obj, opts.fields, m.line);
+                try output.renderJsonObject(w, sa, obj, opts.fields, m.line);
                 try w.writeByte('\n');
             },
             .json => {
                 try w.writeAll("  ");
-                try output.renderJsonObject(w, obj, opts.fields, null);
+                try output.renderJsonObject(w, sa, obj, opts.fields, null);
                 if (idx + 1 < view.len) try w.writeByte(',');
                 try w.writeByte('\n');
             },
@@ -362,4 +363,5 @@ test {
     _ = @import("output.zig");
     _ = @import("sources.zig");
     _ = @import("regex.zig");
+    _ = @import("where.zig");
 }

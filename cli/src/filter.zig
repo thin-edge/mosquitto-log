@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const Options = @import("options.zig").Options;
+const where = @import("where.zig");
 
 pub const Object = std.json.ObjectMap;
 
@@ -131,6 +132,9 @@ pub fn matches(arena: std.mem.Allocator, opts: Options, obj: Object, ns: i96) !b
     if (opts.payload_matches) |re| {
         const bytes = (try payloadBytes(arena, obj)) orelse return false;
         if (!try re.search(arena, bytes)) return false;
+    }
+    if (opts.wheres.len > 0) {
+        if (!try where.matchAll(arena, opts.wheres, obj)) return false;
     }
 
     return true;
