@@ -906,3 +906,51 @@ test "5.14 projection paths" {
     const scalar = try makeRecord(arena, "22.5");
     try testing.expect((try lookupField(arena, scalar, "payload_json")) == null);
 }
+
+test "numbers: float operands, big numbers, integer/float mixes" {
+    try runCases(&.{
+        .{ .expr = "temp > 30.5", .payload = "{\"temp\":30.75}", .want = true },
+        .{ .expr = "temp > 30.5", .payload = "{\"temp\":30.5}", .want = false },
+        .{ .expr = "temp <= -4.25", .payload = "{\"temp\":-4.25}", .want = true },
+        .{ .expr = "temp > 30", .payload = "{\"temp\":30.0}", .want = false },
+        .{ .expr = "temp = 30.0", .payload = "{\"temp\":30}", .want = true },
+        .{ .expr = "temp > 1e1", .payload = "{\"temp\":11}", .want = true },
+        // Integers beyond i64 are kept as number strings by std.json.
+        .{ .expr = "big > 1", .payload = "{\"big\":100000000000000000000}", .want = true },
+        .{ .expr = "big = 100000000000000000000", .payload = "{\"big\":100000000000000000000}", .want = true },
+        .{ .expr = "big is number", .payload = "{\"big\":100000000000000000000}", .want = true },
+        .{ .expr = "big = \"100000000000000000000\"", .payload = "{\"big\":100000000000000000000}", .want = false },
+    });
+}
+
+test "regex combined with quantifiers" {
+    const p = "{\"names\":[\"tmp-a\",\"b\"],\"all\":[\"tmp-a\",\"tmp-b\"]}";
+    try runCases(&.{
+        .{ .expr = "names[*] ~ ^tmp", .payload = p, .want = true },
+        .{ .expr = "names[all] ~ ^tmp", .payload = p, .want = false },
+        .{ .expr = "all[all] ~ ^tmp", .payload = p, .want = true },
+        .{ .expr = "names[*] !~ ^tmp", .payload = p, .want = true },
+        .{ .expr = "all[*] !~ ^tmp", .payload = p, .want = false },
+        .{ .expr = "!names[*] ~ ^x", .payload = p, .want = true },
+    });
+}
+
+test "projection of nested wildcards and quoted keys" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const rec = try makeRecord(arena,
+        \\{"zones":[{"s":[{"t":1},{"t":2}]},{"s":[]},{"s":[{"x":0},{"t":3}]}],"a.b":{"c":5}}
+    );
+    const nested = (try lookupField(arena, rec, "payload_json.zones[*].s[*].t")).?;
+    try testing.expectEqualStrings("[[1,2],[],[3]]", try std.json.Stringify.valueAlloc(arena, nested, .{}));
+    const all = (try lookupField(arena, rec, "payload_json.zones[all].s.#")).?;
+    try testing.expectEqualStrings("[2,0,2]", try std.json.Stringify.valueAlloc(arena, all, .{}));
+    const quoted = (try lookupField(arena, rec, "payload_json[\"a.b\"].c")).?;
+    try testing.expectEqual(@as(i64, 5), quoted.integer);
+    // `[*]` on a non-array is missing; an invalid path falls back to a plain field.
+    try testing.expect((try lookupField(arena, rec, "payload_json.zones[0][*]")) == null);
+    try testing.expect((try lookupField(arena, rec, "payload_json.[x")) == null);
+    // Non-payload record fields resolve paths too.
+    try testing.expect((try lookupField(arena, rec, "topic.x")) == null);
+}

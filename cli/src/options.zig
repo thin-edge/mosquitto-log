@@ -366,3 +366,58 @@ pub const usage =
     \\    2  usage / argument error
     \\
 ;
+
+// --- Tests -------------------------------------------------------------------
+
+const testing = std.testing;
+
+fn parseArgs(arena: std.mem.Allocator, args: []const [:0]const u8) !Result {
+    var argv: std.ArrayList([:0]const u8) = .empty;
+    try argv.append(arena, "mqtt-log");
+    try argv.appendSlice(arena, args);
+    return parse(arena, argv.items, 0);
+}
+
+test "--where is repeatable and keeps each condition in order" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const r = try parseArgs(arena_state.allocator(), &.{ "--where", "temp > 20", "--where", "tags[*] = \"alarm\"" });
+    const opts = r.ok;
+    try testing.expectEqual(@as(usize, 2), opts.wheres.len);
+    try testing.expectEqualStrings("temp > 20", opts.wheres[0].raw);
+    try testing.expectEqual(where.Op.gt, opts.wheres[0].op);
+    try testing.expectEqualStrings("tags[*] = \"alarm\"", opts.wheres[1].raw);
+    try testing.expectEqual(where.Op.eq, opts.wheres[1].op);
+}
+
+test "--where=VALUE splits at the first '='" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const opts = (try parseArgs(arena_state.allocator(), &.{"--where=a=1"})).ok;
+    try testing.expectEqual(@as(usize, 1), opts.wheres.len);
+    try testing.expectEqualStrings("a=1", opts.wheres[0].raw);
+    try testing.expectEqual(where.Op.eq, opts.wheres[0].op);
+    try testing.expectEqual(@as(i64, 1), opts.wheres[0].value.integer);
+}
+
+test "--where reports invalid conditions and a missing value" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expectEqualStrings(
+        "invalid --where 'temp >': missing value after '>'",
+        (try parseArgs(arena, &.{ "--where", "temp >" })).err,
+    );
+    try testing.expectEqualStrings(
+        "invalid --where 'error': missing operator (use '. has KEY' to test that a key exists)",
+        (try parseArgs(arena, &.{ "--where", "error" })).err,
+    );
+    try testing.expectEqualStrings("missing value for --where", (try parseArgs(arena, &.{"--where"})).err);
+}
+
+test "no --where leaves the condition list empty" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const opts = (try parseArgs(arena_state.allocator(), &.{ "--topic", "a/b" })).ok;
+    try testing.expectEqual(@as(usize, 0), opts.wheres.len);
+}
