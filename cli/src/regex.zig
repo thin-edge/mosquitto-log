@@ -6,10 +6,18 @@
 //! Only a boolean "does it match anywhere" (`search`) is needed — no captures.
 //!
 //! Supported syntax:
-//!   literals, `.` (any byte except newline), `*` `+` `?` quantifiers,
-//!   `|` alternation, `(...)` grouping, `^` `$` anchors,
-//!   character classes `[...]` / `[^...]` with `a-z` ranges,
-//!   escapes `\. \* \\ \n \t \r \f \v` and shorthands `\d \D \w \W \s \S`.
+//!   literals, `.` (any byte except newline), `*` `+` `?` `{n}` `{n,}` `{n,m}`
+//!   quantifiers (a trailing lazy `?`, e.g. `*?`, is accepted; it does not
+//!   change a yes/no search result), `|` alternation, `(...)` and
+//!   non-capturing `(?:...)` grouping, a leading `(?i)` for case-insensitive
+//!   (ASCII) matching,
+//!   anchors `^` `$` `\A` `\z` `\Z` and word boundaries `\b` `\B`,
+//!   character classes `[...]` / `[^...]` with `a-z` ranges, shorthands and
+//!   POSIX names such as `[[:alpha:]]`,
+//!   escapes `\n \t \r \f \v \0 \xHH`, shorthands `\d \D \w \W \s \S`, and a
+//!   backslash before any punctuation for the literal character (`\. \* \\`).
+//! A backslash before a letter or digit with no meaning above (e.g. `\q`, `\1`)
+//! is rejected rather than silently read as a literal.
 //! Matching is unanchored (a pattern with no `^`/`$` matches any substring).
 
 const std = @import("std");
@@ -44,6 +52,8 @@ const Inst = union(enum) {
     split: struct { a: u32, b: u32 },
     assert_start,
     assert_end,
+    assert_word_boundary,
+    assert_not_word_boundary,
 };
 
 // --- AST ---------------------------------------------------------------------
@@ -55,6 +65,8 @@ const Node = union(enum) {
     class: u16,
     assert_start,
     assert_end,
+    assert_word_boundary,
+    assert_not_word_boundary,
     concat: [2]*Node,
     alt: [2]*Node,
     star: *Node,
@@ -67,9 +79,36 @@ const Parser = struct {
     pos: usize = 0,
     gpa: std.mem.Allocator,
     classes: *std.ArrayList(Class),
+    /// Set by a leading `(?i)`: letters match either case.
+    icase: bool = false,
 
     fn peek(p: *Parser) ?u8 {
         return if (p.pos < p.pat.len) p.pat[p.pos] else null;
+    }
+
+    /// True if the pattern continues with `s` at the current position.
+    fn lookingAt(p: *Parser, s: []const u8) bool {
+        return std.mem.startsWith(u8, p.pat[p.pos..], s);
+    }
+
+    /// A literal byte, widened to a two-case class under `(?i)`.
+    fn literal(p: *Parser, c: u8) Error!*Node {
+        if (p.icase and std.ascii.isAlphabetic(c)) {
+            const idx: u16 = @intCast(p.classes.items.len);
+            const ranges = try p.gpa.dupe(Range, &.{
+                .{ .lo = std.ascii.toLower(c), .hi = std.ascii.toLower(c) },
+                .{ .lo = std.ascii.toUpper(c), .hi = std.ascii.toUpper(c) },
+            });
+            try p.classes.append(p.gpa, .{ .negated = false, .ranges = ranges });
+            return try p.create(.{ .class = idx });
+        }
+        return try p.create(.{ .char = c });
+    }
+
+    /// Consume an optional lazy-quantifier `?`. A yes/no search finds a match
+    /// whether repetition is greedy or lazy, so it needs no other handling.
+    fn skipLazy(p: *Parser) void {
+        if (p.peek() == '?') p.pos += 1;
     }
 
     fn create(p: *Parser, node: Node) Error!*Node {
@@ -103,14 +142,17 @@ const Parser = struct {
             switch (c) {
                 '*' => {
                     p.pos += 1;
+                    p.skipLazy();
                     node = try p.create(.{ .star = node });
                 },
                 '+' => {
                     p.pos += 1;
+                    p.skipLazy();
                     node = try p.create(.{ .plus = node });
                 },
                 '?' => {
                     p.pos += 1;
+                    p.skipLazy();
                     node = try p.create(.{ .quest = node });
                 },
                 '{' => {
@@ -118,6 +160,7 @@ const Parser = struct {
                     // brace (e.g. a bare `{`) is treated as a literal character,
                     // matching common regex behavior — leave it for parseAtom.
                     const rep = (try p.parseBrace()) orelse break;
+                    p.skipLazy();
                     node = try p.expandRepeat(node, rep.min, rep.max);
                 },
                 else => break,
@@ -177,7 +220,21 @@ const Parser = struct {
             '|', ')' => return null, // let the caller stop here
             '*', '+', '?' => return error.InvalidRegex, // nothing to repeat
             '(' => {
+                const at_start = p.pos == 0;
                 p.pos += 1;
+                if (p.peek() == '?') {
+                    if (p.lookingAt("?:")) {
+                        p.pos += 2; // non-capturing group: same as `(...)` here
+                    } else if (at_start and p.lookingAt("?i)")) {
+                        p.pos += 3;
+                        p.icase = true;
+                        return try p.create(.empty);
+                    } else {
+                        // Lookaround, named groups and other `(?...)` forms
+                        // are not supported (and `(?i)` only at the start).
+                        return error.InvalidRegex;
+                    }
+                }
                 const inner = try p.parseAlt();
                 if (p.peek() != ')') return error.InvalidRegex;
                 p.pos += 1;
@@ -202,7 +259,7 @@ const Parser = struct {
             },
             else => {
                 p.pos += 1;
-                return try p.create(.{ .char = c });
+                return try p.literal(c);
             },
         }
     }
@@ -216,8 +273,41 @@ const Parser = struct {
                 const idx = try p.addShorthand(e);
                 return try p.create(.{ .class = idx });
             },
-            else => return try p.create(.{ .char = escapeChar(e) }),
+            'b' => return try p.create(.assert_word_boundary),
+            'B' => return try p.create(.assert_not_word_boundary),
+            'A' => return try p.create(.assert_start),
+            // `\Z` also allows one trailing newline before the end.
+            'Z' => {
+                const nl = try p.create(.{ .quest = try p.create(.{ .char = '\n' }) });
+                const end = try p.create(.assert_end);
+                return try p.create(.{ .concat = .{ nl, end } });
+            },
+            'z' => return try p.create(.assert_end),
+            else => return try p.literal(try p.escapeByte(e)),
         }
+    }
+
+    /// Resolve a single-byte escape `\e` (the backslash and `e` already
+    /// consumed). Reads the two hex digits of `\xHH`.
+    fn escapeByte(p: *Parser, e: u8) Error!u8 {
+        return switch (e) {
+            'n' => '\n',
+            't' => '\t',
+            'r' => '\r',
+            'f' => 12,
+            'v' => 11,
+            '0' => 0,
+            'x' => {
+                if (p.pos + 2 > p.pat.len) return error.InvalidRegex;
+                const v = std.fmt.parseInt(u8, p.pat[p.pos .. p.pos + 2], 16) catch return error.InvalidRegex;
+                p.pos += 2;
+                return v;
+            },
+            // An unknown letter or digit escape (e.g. `\q`, a `\1`
+            // backreference) is an error, so it is not silently read as the
+            // literal letter. Punctuation escapes (`\.`, `\\`, `\/`) are literal.
+            else => if (std.ascii.isAlphanumeric(e)) error.InvalidRegex else e,
+        };
     }
 
     fn parseClass(p: *Parser) Error!*Node {
@@ -234,25 +324,32 @@ const Parser = struct {
                 p.pos += 1;
                 break;
             }
-            // A class member: either a shorthand (expands to ranges) or a single
-            // char that may start an `a-z` range.
+            // A class member: a shorthand or POSIX name (expands to ranges) or
+            // a single char that may start an `a-z` range.
             if (c == '\\') {
                 p.pos += 1;
                 const e = p.peek() orelse return error.InvalidRegex;
                 p.pos += 1;
                 switch (e) {
                     'd', 'w', 's' => {
-                        try p.appendShorthandRanges(&ranges, e);
+                        try ranges.appendSlice(p.gpa, shorthandRanges(e));
                         continue;
                     },
-                    'D', 'W', 'S' => return error.InvalidRegex, // negated shorthand inside [] unsupported
-                    else => try p.rangeFrom(&ranges, escapeChar(e)),
+                    'D', 'W', 'S' => {
+                        try appendComplement(p.gpa, &ranges, shorthandRanges(std.ascii.toLower(e)));
+                        continue;
+                    },
+                    'b' => try p.rangeFrom(&ranges, 8), // `[\b]` is backspace, as in PCRE
+                    else => try p.rangeFrom(&ranges, try p.escapeByte(e)),
                 }
+            } else if (p.lookingAt("[:")) {
+                try ranges.appendSlice(p.gpa, try p.parsePosixClass());
             } else {
                 p.pos += 1;
                 try p.rangeFrom(&ranges, c);
             }
         }
+        if (p.icase) try addOtherCase(p.gpa, &ranges);
         const idx: u16 = @intCast(p.classes.items.len);
         try p.classes.append(p.gpa, .{ .negated = negated, .ranges = try ranges.toOwnedSlice(p.gpa) });
         return try p.create(.{ .class = idx });
@@ -264,11 +361,14 @@ const Parser = struct {
         if (p.peek() == '-' and p.pos + 1 < p.pat.len and p.pat[p.pos + 1] != ']') {
             p.pos += 1; // consume '-'
             var hi = p.peek().?;
-            if (hi == '\\') {
-                p.pos += 1;
-                hi = escapeChar(p.peek() orelse return error.InvalidRegex);
-            }
             p.pos += 1;
+            if (hi == '\\') {
+                const e = p.peek() orelse return error.InvalidRegex;
+                p.pos += 1;
+                // A shorthand such as `\d` cannot end a range.
+                if (std.mem.indexOfScalar(u8, "dDwWsS", e) != null) return error.InvalidRegex;
+                hi = if (e == 'b') 8 else try p.escapeByte(e);
+            }
             if (hi < lo) return error.InvalidRegex;
             try ranges.append(p.gpa, .{ .lo = lo, .hi = hi });
         } else {
@@ -276,8 +376,14 @@ const Parser = struct {
         }
     }
 
-    fn appendShorthandRanges(p: *Parser, ranges: *std.ArrayList(Range), kind: u8) Error!void {
-        for (shorthandRanges(kind)) |r| try ranges.append(p.gpa, r);
+    /// Parse a POSIX class name such as `[:alpha:]` inside a bracket
+    /// expression, at its `[:`.
+    fn parsePosixClass(p: *Parser) Error![]const Range {
+        const start = p.pos + 2; // skip "[:"
+        const close = std.mem.indexOfPos(u8, p.pat, start, ":]") orelse return error.InvalidRegex;
+        const ranges = posixRanges(p.pat[start..close]) orelse return error.InvalidRegex;
+        p.pos = close + 2;
+        return ranges;
     }
 
     fn addShorthand(p: *Parser, kind: u8) Error!u16 {
@@ -288,6 +394,50 @@ const Parser = struct {
         return idx;
     }
 };
+
+/// Append the ranges covering every byte not in `src`.
+fn appendComplement(gpa: std.mem.Allocator, ranges: *std.ArrayList(Range), src: []const Range) Error!void {
+    var member: [256]bool = @splat(false);
+    for (src) |r| {
+        for (r.lo..@as(usize, r.hi) + 1) |b| member[b] = true;
+    }
+    var b: usize = 0;
+    while (b < 256) {
+        if (member[b]) {
+            b += 1;
+            continue;
+        }
+        const lo = b;
+        while (b < 256 and !member[b]) b += 1;
+        try ranges.append(gpa, .{ .lo = @intCast(lo), .hi = @intCast(b - 1) });
+    }
+}
+
+/// For `(?i)`: add the other-case counterpart of every ASCII letter in `ranges`.
+fn addOtherCase(gpa: std.mem.Allocator, ranges: *std.ArrayList(Range)) Error!void {
+    const n = ranges.items.len;
+    for (0..n) |i| {
+        const r = ranges.items[i];
+        // lower-case overlap -> upper, and upper-case overlap -> lower
+        inline for (.{ .{ 'a', 'z' }, .{ 'A', 'Z' } }) |span| {
+            const lo = @max(r.lo, span[0]);
+            const hi = @min(r.hi, span[1]);
+            if (lo <= hi) try ranges.append(gpa, .{ .lo = lo ^ 0x20, .hi = hi ^ 0x20 });
+        }
+    }
+}
+
+fn isWordByte(b: u8) bool {
+    return std.ascii.isAlphanumeric(b) or b == '_';
+}
+
+/// True if `pos` sits between a word byte (`\w`) and a non-word byte (or the
+/// start or end of the input).
+fn atWordBoundary(input: []const u8, pos: usize) bool {
+    const before = pos > 0 and isWordByte(input[pos - 1]);
+    const after = pos < input.len and isWordByte(input[pos]);
+    return before != after;
+}
 
 /// Read a run of decimal digits from `s` starting at `i.*`, advancing `i`.
 /// Returns null if there is no digit. Saturates to keep absurd counts from
@@ -301,16 +451,27 @@ fn readUint(s: []const u8, i: *usize) ?usize {
     return if (i.* == start) null else v;
 }
 
-fn escapeChar(e: u8) u8 {
-    return switch (e) {
-        'n' => '\n',
-        't' => '\t',
-        'r' => '\r',
-        'f' => 12,
-        'v' => 11,
-        '0' => 0,
-        else => e, // \. \* \\ \/ etc. -> the literal character
+/// Ranges for a POSIX bracket-expression class name, or null if unknown.
+fn posixRanges(name: []const u8) ?[]const Range {
+    const table = .{
+        .{ "alpha", &[_]Range{ .{ .lo = 'A', .hi = 'Z' }, .{ .lo = 'a', .hi = 'z' } } },
+        .{ "digit", &[_]Range{.{ .lo = '0', .hi = '9' }} },
+        .{ "alnum", &[_]Range{ .{ .lo = '0', .hi = '9' }, .{ .lo = 'A', .hi = 'Z' }, .{ .lo = 'a', .hi = 'z' } } },
+        .{ "upper", &[_]Range{.{ .lo = 'A', .hi = 'Z' }} },
+        .{ "lower", &[_]Range{.{ .lo = 'a', .hi = 'z' }} },
+        .{ "xdigit", &[_]Range{ .{ .lo = '0', .hi = '9' }, .{ .lo = 'A', .hi = 'F' }, .{ .lo = 'a', .hi = 'f' } } },
+        .{ "punct", &[_]Range{ .{ .lo = '!', .hi = '/' }, .{ .lo = ':', .hi = '@' }, .{ .lo = '[', .hi = '`' }, .{ .lo = '{', .hi = '~' } } },
+        .{ "blank", &[_]Range{ .{ .lo = ' ', .hi = ' ' }, .{ .lo = '\t', .hi = '\t' } } },
+        .{ "cntrl", &[_]Range{ .{ .lo = 0, .hi = 31 }, .{ .lo = 127, .hi = 127 } } },
+        .{ "print", &[_]Range{.{ .lo = ' ', .hi = '~' }} },
+        .{ "graph", &[_]Range{.{ .lo = '!', .hi = '~' }} },
+        .{ "space", shorthandRanges('s') },
+        .{ "word", shorthandRanges('w') },
     };
+    inline for (table) |entry| {
+        if (std.mem.eql(u8, name, entry[0])) return entry[1];
+    }
+    return null;
 }
 
 fn shorthandRanges(lower_kind: u8) []const Range {
@@ -342,6 +503,8 @@ const Compiler = struct {
             .class => |i| _ = try c.emit(.{ .class = i }),
             .assert_start => _ = try c.emit(.assert_start),
             .assert_end => _ = try c.emit(.assert_end),
+            .assert_word_boundary => _ = try c.emit(.assert_word_boundary),
+            .assert_not_word_boundary => _ = try c.emit(.assert_not_word_boundary),
             .concat => |ab| {
                 try c.compile(ab[0]);
                 try c.compile(ab[1]);
@@ -456,6 +619,8 @@ pub const Regex = struct {
             },
             .assert_start => if (pos == 0) self.addThread(list, gen, visited, pc + 1, input, pos),
             .assert_end => if (pos == input.len) self.addThread(list, gen, visited, pc + 1, input, pos),
+            .assert_word_boundary => if (atWordBoundary(input, pos)) self.addThread(list, gen, visited, pc + 1, input, pos),
+            .assert_not_word_boundary => if (!atWordBoundary(input, pos)) self.addThread(list, gen, visited, pc + 1, input, pos),
             else => list.appendAssumeCapacity(pc), // char, any, class, match
         }
     }
@@ -571,4 +736,82 @@ test "malformed brace is a literal" {
 test "oversized counted repetition is rejected" {
     try testing.expectError(error.InvalidRegex, matchesPattern("a{5000}", "a"));
     try testing.expectError(error.InvalidRegex, matchesPattern("a{3,2}", "a"));
+}
+
+test "word boundaries \\b and \\B" {
+    try testing.expect(try matchesPattern("\\bON\\b", "ON"));
+    try testing.expect(try matchesPattern("\\bON\\b", "state ON"));
+    try testing.expect(try matchesPattern("\\bON\\b", "{\"s\":\"ON\"}"));
+    try testing.expect(!try matchesPattern("\\bON\\b", "ONLINE"));
+    try testing.expect(!try matchesPattern("\\bON\\b", "BUTTON"));
+    try testing.expect(try matchesPattern("\\bte", "temp"));
+    try testing.expect(!try matchesPattern("\\bmp", "temp"));
+    try testing.expect(try matchesPattern("\\Bmp", "temp"));
+    try testing.expect(!try matchesPattern("\\Bte", "temp"));
+    try testing.expect(!try matchesPattern("\\b", ""));
+    try testing.expect(try matchesPattern("\\B", ""));
+    try testing.expect(try matchesPattern("^\\b\\w+\\b$", "word_1"));
+}
+
+test "\\A \\z \\Z anchors" {
+    try testing.expect(try matchesPattern("\\AON\\z", "ON"));
+    try testing.expect(!try matchesPattern("\\AON\\z", "ON\n"));
+    try testing.expect(try matchesPattern("\\AON\\Z", "ON\n"));
+    try testing.expect(try matchesPattern("\\AON\\Z", "ON"));
+    try testing.expect(!try matchesPattern("\\AON", "xON"));
+}
+
+test "non-capturing groups" {
+    try testing.expect(try matchesPattern("^(?:ab)+$", "abab"));
+    try testing.expect(!try matchesPattern("^(?:ab)+$", "aba"));
+    try testing.expect(try matchesPattern("(?:cat|dog)s", "dogs"));
+}
+
+test "case-insensitive (?i)" {
+    try testing.expect(try matchesPattern("(?i)error", "ERROR: disk"));
+    try testing.expect(try matchesPattern("(?i)^on$", "On"));
+    try testing.expect(try matchesPattern("(?i)[a-c]x", "BX"));
+    try testing.expect(try matchesPattern("(?i)[^a-z]", "A1"));
+    try testing.expect(!try matchesPattern("(?i)[^a-z]", "AbC"));
+    try testing.expect(!try matchesPattern("error", "ERROR"));
+    try testing.expectError(error.InvalidRegex, matchesPattern("a(?i)b", "ab"));
+}
+
+test "lazy quantifiers are accepted" {
+    try testing.expect(try matchesPattern("a.*?c", "abbbc"));
+    try testing.expect(try matchesPattern("^a+?$", "aaa"));
+    try testing.expect(try matchesPattern("^ab??c$", "ac"));
+    try testing.expect(try matchesPattern("^a{2,3}?$", "aaa"));
+}
+
+test "hex escapes" {
+    try testing.expect(try matchesPattern("\\x41\\x42", "xAB"));
+    try testing.expect(try matchesPattern("[\\x30-\\x39]", "7"));
+    try testing.expectError(error.InvalidRegex, matchesPattern("\\x4", ""));
+    try testing.expectError(error.InvalidRegex, matchesPattern("\\xZZ", ""));
+}
+
+test "negated shorthands and POSIX names in classes" {
+    try testing.expect(try matchesPattern("^[\\D]+$", "abc"));
+    try testing.expect(!try matchesPattern("[\\D]", "123"));
+    try testing.expect(try matchesPattern("^[\\W.]+$", "-.-"));
+    try testing.expect(try matchesPattern("^[[:alpha:]]+$", "Hello"));
+    try testing.expect(!try matchesPattern("^[[:alpha:]]+$", "Hello1"));
+    try testing.expect(try matchesPattern("^[[:xdigit:]]+$", "dEaD01"));
+    try testing.expect(try matchesPattern("[[:punct:]]", "a,b"));
+    try testing.expect(try matchesPattern("^[^[:space:]]+$", "no-space"));
+    try testing.expectError(error.InvalidRegex, matchesPattern("[[:bogus:]]", ""));
+    try testing.expectError(error.InvalidRegex, matchesPattern("[a-\\d]", ""));
+}
+
+test "unknown letter and digit escapes are rejected" {
+    try testing.expectError(error.InvalidRegex, matchesPattern("\\q", ""));
+    try testing.expectError(error.InvalidRegex, matchesPattern("(a)\\1", ""));
+    try testing.expectError(error.InvalidRegex, matchesPattern("[\\q]", ""));
+    try testing.expect(try matchesPattern("a\\/b\\-c", "a/b-c"));
+}
+
+test "unsupported group syntax is rejected" {
+    try testing.expectError(error.InvalidRegex, matchesPattern("a(?=b)", "ab"));
+    try testing.expectError(error.InvalidRegex, matchesPattern("(?<n>a)", "a"));
 }

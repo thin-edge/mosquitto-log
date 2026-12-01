@@ -313,11 +313,24 @@ resolved absolute UTC instant in parentheses, so the assertion is unambiguous.
 **Payload matching.** `--payload-contains <S>` (literal substring) and
 `--payload-matches <REGEX>` both match against the **decoded payload** and
 combine with the count assertions to check message content. The regex engine is
-a small built-in (no external dependency) supporting `.`, `*`, `+`, `?`,
-`{n}`/`{n,}`/`{n,m}`, `|`, `(...)`, character classes `[...]`/`[^...]` with
-`a-z` ranges, anchors `^`/`$`, and the shorthands `\d \w \s` (and `\D \W \S`).
-Matching is unanchored — `--payload-matches ON` matches any payload containing
-`ON`; use `^ON$` for an exact match.
+a small built-in (no external dependency) supporting:
+
+- `.`, `*`, `+`, `?` and `{n}`/`{n,}`/`{n,m}`. Lazy forms such as `*?` are
+  accepted and give the same result, since only "does it match" is checked.
+- `|` alternation, `(...)` and non-capturing `(?:...)` groups.
+- Character classes `[...]`/`[^...]` with `a-z` ranges, shorthands (including
+  `[\D]`) and POSIX names such as `[[:alpha:]]`, `[[:xdigit:]]`, `[[:punct:]]`.
+- Anchors `^`/`$` (also `\A`, `\z`, and `\Z`, which allows one trailing
+  newline) and word boundaries `\b`/`\B`.
+- The shorthands `\d \w \s` (and `\D \W \S`), the escapes `\n \t \r \f \v \0`
+  and `\xHH`, and a backslash before punctuation for the literal character.
+- A leading `(?i)` for case-insensitive (ASCII) matching.
+
+Backreferences, lookaround and unknown escapes such as `\q` are rejected with
+an error instead of being read as literal letters.
+
+Matching is unanchored: `--payload-matches ON` matches any payload containing
+`ON`. Use `\bON\b` to match `ON` as a whole word, or `^ON$` for an exact match.
 
 Exit codes: `0` success (assertions passed), `1` a count assertion failed,
 `2` usage/argument error.
