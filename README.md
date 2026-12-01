@@ -17,7 +17,7 @@ A standalone Mosquitto broker plugin that logs MQTT messages and control-plane e
 
 ## Requirements
 
-- [Zig](https://ziglang.org/download/) 0.16.0 or later, tested with 0.16 and 0.17 (`brew install zig`) — bundles its own C compiler and cross-compiles to every target
+- [Zig](https://ziglang.org/download/) 0.17.0 or later (`brew install zig`) — bundles its own C compiler and cross-compiles to every target
 - A running **Mosquitto 2.1.x** broker (plugin API v5) to load the plugin into
 - Optional: `just` command runner (`brew install just`)
 

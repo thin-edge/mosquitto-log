@@ -2,7 +2,7 @@
     .name = .mosquitto_message_logger,
     .version = "0.1.0",
     .fingerprint = 0xc220744a7dcdd755,
-    .minimum_zig_version = "0.16.0",
+    .minimum_zig_version = "0.17.0",
     
     // Mosquitto 2.1.x headers, used only for the plugin API (v5) at build time.
     .dependencies = .{
