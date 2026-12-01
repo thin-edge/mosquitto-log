@@ -304,7 +304,9 @@ pub const usage =
     \\        --max-size <N>      Maximum payload_len (bytes)
     \\        --payload-contains <S>   Literal substring match on decoded payload
     \\        --payload-matches <RE>   Regex match on decoded payload. Supports
-    \\                            . * + ? {n,m} | () [] ^ $ and \d \w \s (and negations).
+    \\                            . * + ? {n,m} (and lazy *? etc) | () (?:) [] [[:alpha:]]
+    \\                            ^ $ \A \z \Z \b \B \d \w \s (and negations) \xHH,
+    \\                            and a leading (?i) for case-insensitive matching.
     \\                            Unanchored, so it matches any substring.
     \\        --reason <N>        Exact reason code (disconnect)
     \\
