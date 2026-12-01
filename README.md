@@ -263,10 +263,12 @@ mqtt-log --qos 1,2 --retain             # QoS level(s) and retained flag
 mqtt-log --min-size 10 --max-size 256   # payload_len bounds (bytes)
 mqtt-log --payload-contains '"temp"'    # literal substring of the decoded payload
 mqtt-log --payload-matches 'temp[0-9]+' # regex on the decoded payload
+mqtt-log --where 'temp > 30'            # typed condition on the JSON payload (repeatable)
 mqtt-log --reason 0                      # disconnect reason code
 
 # Choose fields, output format, order, and how many
 mqtt-log --fields timestamp,topic,payload            # projection
+mqtt-log --fields topic,payload_json.temp -o table   # paths into the JSON payload
 mqtt-log --output json                               # json | ndjson | text | list | table
 mqtt-log --format '{timestamp} {topic} {payload}'    # custom line template
 mqtt-log --sort-by newest --head 20                  # newest 20 (or --tail N)
@@ -294,6 +296,9 @@ mqtt-log --type disconnect --reason 1 --max-count 0 -q
 # Assert a payload matches a regex (--payload-matches) or contains a literal
 mqtt-log --topic 'sensors/+/temp' --payload-matches '^[0-9]+(\.[0-9]+)?$' --min-count 1 -q
 mqtt-log --payload-contains 'ERROR' --max-count 0 -q
+
+# Assert on typed JSON fields (--where)
+mqtt-log --topic 'te/+/+/+/+/cmd/+/+' --where 'status = "failed"' --max-count 0 -q
 ```
 
 A failed assertion looks like:
@@ -331,6 +336,57 @@ an error instead of being read as literal letters.
 
 Matching is unanchored: `--payload-matches ON` matches any payload containing
 `ON`. Use `\bON\b` to match `ON` as a whole word, or `^ON$` for an exact match.
+
+**Typed JSON conditions (`--where`).** For JSON payloads, `--where '<cond>'`
+tests a field of the payload instead of its raw text, so whitespace, key order
+and `31` vs `31.0` do not matter. The flag is repeatable and all conditions
+must hold (they are also ANDed with every other filter). A condition is
+`[!]PATH OP VALUE`; always wrap it in single quotes in the shell.
+
+| Path | Meaning |
+|------|---------|
+| `device.status.code` | nested object keys (a leading `.` is optional) |
+| `values[0]`, `values[-1]` | array index, negative counts from the end |
+| `["key.with.dots"]`, `meta["a b"]` | keys with special characters, JSON-quoted |
+| `sensors[*].temp` | **any** element matches |
+| `sensors[all].temp` | **every** element matches (true for an empty array) |
+| `values.#` | number of array elements / object keys |
+| `.` | the payload root, e.g. `. > 20` for a payload of `22.5` |
+
+| Operator | Meaning |
+|----------|---------|
+| `=` `==` `!=` | typed equality: `20` = `20.0`, but `20` ≠ `"20"`. Arrays and objects compare deeply. A value that is not valid JSON is a string, so `state = ON` is `state = "ON"` |
+| `>` `>=` `<` `<=` | numbers numerically, strings by byte order (fine for same-format ISO timestamps) |
+| `~` `!~` | regex (same engine as `--payload-matches`) on string values |
+| `is TYPE` | `string`, `number`, `bool`, `null`, `array` or `object` |
+| `has KEY`, `nothas KEY` | jq-style: the container on the left has / lacks the key (or array index) |
+| `!` prefix | negates the whole condition |
+
+A missing field makes a condition false, including `!=` and `nothas`. The
+leading `!` is a plain negation and so is true when the field is missing; use
+`has` to require the field as well:
+
+```bash
+mqtt-log --where 'temp > 30'                        # {"temp":31}
+mqtt-log --where 'device.status.code != 200'        # not {"device":{}} (missing)
+mqtt-log --where 'tags[*] = "alarm"'                # tags contains "alarm"
+mqtt-log --where '. has tags' --where '!tags[*] = "alarm"'  # has tags, none is "alarm"
+mqtt-log --where 'sensors[*].temp > 30'             # any sensor above 30
+mqtt-log --where 'sensors[all].ok = true' --where 'sensors.# > 0'  # all ok, not empty
+mqtt-log --where 'name ~ ^tmp' --where 'temp is number'
+mqtt-log --where '. nothas error'                   # JSON object without "error"
+```
+
+Paths are resolved against `payload_json`; for JSON scalar payloads (`22.5`,
+`"ON"`) the `payload` text is parsed instead. Text and binary payloads have no
+JSON root, so every `--where` condition is false for them (and every `!`
+condition true); use `--payload-contains`/`--payload-matches` there. The same
+paths work in `--fields`, `--format` and every output mode, prefixed with the
+record field: `--fields topic,payload_json.temp`,
+`--format '{payload_json.device.id}'`, `--fields 'payload_json.sensors[*].id'`
+(a JSON array of the values found). The full language, with examples and what
+is deliberately not supported (OR, functions, arithmetic), is in
+[docs/proposals/payload-where.md](docs/proposals/payload-where.md).
 
 Exit codes: `0` success (assertions passed), `1` a count assertion failed,
 `2` usage/argument error.

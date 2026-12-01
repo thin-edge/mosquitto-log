@@ -9,6 +9,7 @@ const std = @import("std");
 const filter = @import("filter.zig");
 const Object = filter.Object;
 const opts_mod = @import("options.zig");
+const where = @import("where.zig");
 
 /// Fields shown by `text`/`list`/`table` output when the user gives no explicit
 /// `--fields`. The verbose `payload_json` / `payload_base64` / `payload_len` are
@@ -31,7 +32,8 @@ fn writeScalar(w: *std.Io.Writer, v: std.json.Value) !void {
     }
 }
 
-/// Resolve a field name to a printable value and write it. `payload` is special:
+/// Resolve a field name (or a path such as `payload_json.temp`, see
+/// `where.lookupField`) to a printable value and write it. `payload` is special:
 /// it yields the decoded payload bytes (text or base64-decoded), so it works
 /// even for records that only carry `payload_base64`.
 fn writeField(w: *std.Io.Writer, arena: std.mem.Allocator, obj: Object, name: []const u8) !bool {
@@ -42,7 +44,7 @@ fn writeField(w: *std.Io.Writer, arena: std.mem.Allocator, obj: Object, name: []
         }
         return false;
     }
-    const v = obj.get(name) orelse return false;
+    const v = (try where.lookupField(arena, obj, name)) orelse return false;
     try writeScalar(w, v);
     return true;
 }
@@ -69,7 +71,7 @@ fn writeKeyValues(
             first = false;
             continue;
         }
-        const v = obj.get(name) orelse continue;
+        const v = (try where.lookupField(arena, obj, name)) orelse continue;
         if (!first) try w.writeAll(separator);
         try w.print("{s}=", .{name});
         try writeScalar(w, v);
@@ -98,7 +100,7 @@ pub fn cellString(arena: std.mem.Allocator, obj: Object, name: []const u8) ![]co
         const bytes = (try filter.payloadBytes(arena, obj)) orelse return "";
         return arena.dupe(u8, bytes);
     }
-    const v = obj.get(name) orelse return "";
+    const v = (try where.lookupField(arena, obj, name)) orelse return "";
     return switch (v) {
         .string => |s| try arena.dupe(u8, s),
         .number_string => |s| try arena.dupe(u8, s),
@@ -233,6 +235,7 @@ pub fn writeTable(
 /// Otherwise a projected object is built.
 pub fn renderJsonObject(
     w: *std.Io.Writer,
+    arena: std.mem.Allocator,
     obj: Object,
     fields: []const []const u8,
     raw_line: ?[]const u8,
@@ -248,7 +251,7 @@ pub fn renderJsonObject(
     var s: std.json.Stringify = .{ .writer = w, .options = .{} };
     try s.beginObject();
     for (fields) |name| {
-        const v = obj.get(name) orelse continue;
+        const v = (try where.lookupField(arena, obj, name)) orelse continue;
         try s.objectField(name);
         try s.write(v);
     }

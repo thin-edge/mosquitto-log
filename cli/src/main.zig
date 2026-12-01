@@ -175,6 +175,7 @@ fn describeCriteria(ew: *std.Io.Writer, opts: options.Options) !void {
     if (opts.max_size) |v| try ew.print("    max-size: {d}\n", .{v});
     if (opts.payload_contains) |v| try ew.print("    payload-contains: {s}\n", .{v});
     if (opts.payload_matches_raw) |v| try ew.print("    payload-matches: {s}\n", .{v});
+    for (opts.wheres) |c| try ew.print("    where: {s}\n", .{c.raw});
     if (opts.reason) |v| try ew.print("    reason: {d}\n", .{v});
 }
 
@@ -285,12 +286,12 @@ fn render(w: *std.Io.Writer, gpa: std.mem.Allocator, opts: options.Options, view
             .text => try output.renderText(w, sa, obj, opts.fields),
             .list => try output.renderList(w, sa, obj, opts.fields),
             .ndjson => {
-                try output.renderJsonObject(w, obj, opts.fields, m.line);
+                try output.renderJsonObject(w, sa, obj, opts.fields, m.line);
                 try w.writeByte('\n');
             },
             .json => {
                 try w.writeAll("  ");
-                try output.renderJsonObject(w, obj, opts.fields, null);
+                try output.renderJsonObject(w, sa, obj, opts.fields, null);
                 if (idx + 1 < view.len) try w.writeByte(',');
                 try w.writeByte('\n');
             },
@@ -354,6 +355,94 @@ test "assertionFailure none configured" {
     try testing.expectEqual(@as(?AssertionKind, null), assertionFailure(.{}, 999));
 }
 
+test "describeCriteria lists each --where condition" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const where = @import("where.zig");
+    const conds = [_]where.Condition{
+        (try where.parse(arena, "status = \"failed\"")).ok,
+        (try where.parse(arena, "!tags[*] = alarm")).ok,
+    };
+    var aw = std.Io.Writer.Allocating.init(testing.allocator);
+    defer aw.deinit();
+    try describeCriteria(&aw.writer, .{ .paths = &.{"a.log"}, .types = &.{"publish_in"}, .wheres = &conds });
+    try testing.expectEqualStrings(
+        "    files: a.log\n" ++
+            "    type: publish_in\n" ++
+            "    where: status = \"failed\"\n" ++
+            "    where: !tags[*] = alarm\n",
+        aw.written(),
+    );
+}
+
+const sample_lines = [_][]const u8{
+    "{\"topic\":\"t1\",\"payload\":\"x\",\"payload_json\":{\"temp\":22.5,\"device\":{\"id\":\"d1\"},\"sensors\":[{\"id\":\"s1\"},{\"id\":\"s2\"}]}}",
+    "{\"topic\":\"t2\",\"payload\":\"ON\"}",
+};
+
+fn renderSample(opts: options.Options) ![]u8 {
+    var view: [sample_lines.len]Match = undefined;
+    for (sample_lines, 0..) |line, i| view[i] = .{ .ns = 0, .seq = i, .line = line };
+    var aw = std.Io.Writer.Allocating.init(testing.allocator);
+    errdefer aw.deinit();
+    try render(&aw.writer, testing.allocator, opts, &view, null);
+    return aw.toOwnedSlice();
+}
+
+test "render resolves payload paths in every output mode" {
+    const fields = [_][]const u8{ "topic", "payload_json.temp", "payload_json.sensors[*].id", "payload_json.sensors.#" };
+
+    const text = try renderSample(.{ .fields = &fields });
+    defer testing.allocator.free(text);
+    try testing.expectEqualStrings(
+        "topic=t1 payload_json.temp=22.5 payload_json.sensors[*].id=[\"s1\",\"s2\"] payload_json.sensors.#=2\n" ++
+            "topic=t2\n", // missing paths are omitted
+        text,
+    );
+
+    const list = try renderSample(.{ .fields = &fields, .output = .list });
+    defer testing.allocator.free(list);
+    try testing.expectEqualStrings(
+        "topic=t1\npayload_json.temp=22.5\npayload_json.sensors[*].id=[\"s1\",\"s2\"]\npayload_json.sensors.#=2\n\n" ++
+            "topic=t2\n\n",
+        list,
+    );
+
+    const nd = try renderSample(.{ .fields = &fields, .output = .ndjson });
+    defer testing.allocator.free(nd);
+    try testing.expectEqualStrings(
+        "{\"topic\":\"t1\",\"payload_json.temp\":22.5,\"payload_json.sensors[*].id\":[\"s1\",\"s2\"],\"payload_json.sensors.#\":2}\n" ++
+            "{\"topic\":\"t2\"}\n",
+        nd,
+    );
+
+    const js = try renderSample(.{ .fields = &fields, .output = .json });
+    defer testing.allocator.free(js);
+    try testing.expectEqualStrings(
+        "[\n  {\"topic\":\"t1\",\"payload_json.temp\":22.5,\"payload_json.sensors[*].id\":[\"s1\",\"s2\"],\"payload_json.sensors.#\":2},\n" ++
+            "  {\"topic\":\"t2\"}\n]\n",
+        js,
+    );
+
+    const fmt = try renderSample(.{ .format = "{topic} [{payload_json.device.id}] {payload_json.sensors[-1].id}" });
+    defer testing.allocator.free(fmt);
+    try testing.expectEqualStrings("t1 [d1] s2\nt2 [] \n", fmt);
+}
+
+test "render table uses the path as the header and leaves missing cells empty" {
+    const fields = [_][]const u8{ "topic", "payload_json.temp", "payload_json.device.id" };
+    const out = try renderSample(.{ .fields = &fields, .output = .table });
+    defer testing.allocator.free(out);
+    try testing.expectEqualStrings(
+        "topic  payload_json.temp  payload_json.device.id\n" ++
+            "-----  -----------------  ----------------------\n" ++
+            "t1                  22.5  d1\n" ++
+            "t2                        \n",
+        out,
+    );
+}
+
 test {
     // Pull in the unit tests defined in each module.
     _ = @import("time.zig");
@@ -362,4 +451,5 @@ test {
     _ = @import("output.zig");
     _ = @import("sources.zig");
     _ = @import("regex.zig");
+    _ = @import("where.zig");
 }

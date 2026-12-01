@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const Options = @import("options.zig").Options;
+const where = @import("where.zig");
 
 pub const Object = std.json.ObjectMap;
 
@@ -132,6 +133,9 @@ pub fn matches(arena: std.mem.Allocator, opts: Options, obj: Object, ns: i96) !b
         const bytes = (try payloadBytes(arena, obj)) orelse return false;
         if (!try re.search(arena, bytes)) return false;
     }
+    if (opts.wheres.len > 0) {
+        if (!try where.matchAll(arena, opts.wheres, obj)) return false;
+    }
 
     return true;
 }
@@ -155,4 +159,39 @@ test "topicMatches multi-level #" {
     try testing.expect(topicMatches("home/#", "home")); // # matches parent level too
     try testing.expect(topicMatches("#", "any/thing/here"));
     try testing.expect(!topicMatches("home/#", "away/x"));
+}
+
+fn parseRecord(arena: std.mem.Allocator, line: []const u8) !Object {
+    return (try std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{})).object;
+}
+
+test "matches applies --where together with the other filters" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const hot = try parseRecord(arena, "{\"topic\":\"home/temp\",\"payload\":\"{\\\"temp\\\":31}\",\"payload_json\":{\"temp\":31}}");
+    const cold = try parseRecord(arena, "{\"topic\":\"home/temp\",\"payload\":\"{\\\"temp\\\":12}\",\"payload_json\":{\"temp\":12}}");
+    const other = try parseRecord(arena, "{\"topic\":\"away/temp\",\"payload\":\"{\\\"temp\\\":31}\",\"payload_json\":{\"temp\":31}}");
+    const text = try parseRecord(arena, "{\"topic\":\"home/temp\",\"payload\":\"31\"}");
+    const on = try parseRecord(arena, "{\"topic\":\"home/temp\",\"payload\":\"ON\"}");
+
+    const conds = [_]where.Condition{(try where.parse(arena, "temp > 30")).ok};
+    const opts: Options = .{ .topic = "home/#", .wheres = &conds };
+    try testing.expect(try matches(arena, opts, hot, 0));
+    try testing.expect(!try matches(arena, opts, cold, 0)); // --where fails
+    try testing.expect(!try matches(arena, opts, other, 0)); // --topic fails
+    try testing.expect(!try matches(arena, opts, text, 0)); // scalar 31 has no "temp"
+    try testing.expect(!try matches(arena, opts, on, 0)); // not JSON
+
+    // Several conditions are ANDed.
+    const both = [_]where.Condition{
+        (try where.parse(arena, "temp > 30")).ok,
+        (try where.parse(arena, "temp < 20")).ok,
+    };
+    try testing.expect(!try matches(arena, .{ .wheres = &both }, hot, 0));
+    try testing.expect(!try matches(arena, .{ .wheres = &both }, cold, 0));
+
+    // Scalar payloads use the parsed `payload` as the root.
+    const root = [_]where.Condition{(try where.parse(arena, ". >= 31")).ok};
+    try testing.expect(try matches(arena, .{ .wheres = &root }, text, 0));
 }

@@ -7,6 +7,7 @@
 const std = @import("std");
 const time = @import("time.zig");
 const regex = @import("regex.zig");
+const where = @import("where.zig");
 
 pub const OutputFormat = enum { text, list, table, json, ndjson };
 pub const SortOrder = enum { oldest, newest };
@@ -40,6 +41,8 @@ pub const Options = struct {
     // `payload_matches_raw` keeps the pattern string for messages.
     payload_matches: ?regex.Regex = null,
     payload_matches_raw: ?[]const u8 = null,
+    // Typed conditions on the JSON payload (`--where`, repeatable, ANDed).
+    wheres: []const where.Condition = &.{},
     reason: ?i64 = null,
 
     fields: []const []const u8 = &.{},
@@ -112,6 +115,7 @@ pub fn parse(
     var encodings: std.ArrayList([]const u8) = .empty;
     var fields: std.ArrayList([]const u8) = .empty;
     var qos: std.ArrayList(i64) = .empty;
+    var wheres: std.ArrayList(where.Condition) = .empty;
 
     var ctx: ParseCtx = .{ .arena = arena, .argv = argv, .i = 1, .now_ns = now_ns };
 
@@ -196,6 +200,12 @@ pub fn parse(
                 error.InvalidRegex => return ctx.errf("invalid --payload-matches regex: '{s}'", .{v}),
             };
             opts.payload_matches_raw = try arena.dupe(u8, v);
+        } else if (std.mem.eql(u8, name, "--where")) {
+            const v = ctx.value(inline_val) orelse return missing(&ctx, name);
+            switch (try where.parse(arena, v)) {
+                .ok => |c| try wheres.append(arena, c),
+                .err => |msg| return ctx.errf("invalid --where '{s}': {s}", .{ v, msg }),
+            }
         } else if (std.mem.eql(u8, name, "--reason")) {
             const v = ctx.value(inline_val) orelse return missing(&ctx, name);
             opts.reason = std.fmt.parseInt(i64, v, 10) catch return ctx.errf("invalid --reason: '{s}'", .{v});
@@ -247,6 +257,7 @@ pub fn parse(
     opts.encodings = try encodings.toOwnedSlice(arena);
     opts.fields = try fields.toOwnedSlice(arena);
     opts.qos = try qos.toOwnedSlice(arena);
+    opts.wheres = try wheres.toOwnedSlice(arena);
     return .{ .ok = opts };
 }
 
@@ -308,17 +319,34 @@ pub const usage =
     \\                            ^ $ \A \z \Z \b \B \d \w \s (and negations) \xHH,
     \\                            and a leading (?i) for case-insensitive matching.
     \\                            Unanchored, so it matches any substring.
+    \\        --where <COND>      Typed condition on the JSON payload. Repeatable; all
+    \\                            conditions must hold. COND is '[!]PATH OP VALUE':
+    \\                              PATH   a.b.c  a[0]  a[-1]  a["key.with.dots"]
+    \\                                     a[*] (any element)  a[all] (every element)
+    \\                                     a.# (array/object size)  . (payload root)
+    \\                              OP     = != > >= < <= (typed: 20 is not "20";
+    \\                                     unquoted non-JSON values are strings)
+    \\                                     ~ !~ (regex on strings)
+    \\                                     is string|number|bool|null|array|object
+    \\                                     has KEY / nothas KEY (on the container)
+    \\                              !      negates the condition (true if missing)
+    \\                            A missing field makes a condition false. Quote it:
+    \\                              --where 'temp > 30'  --where 'tags[*] = "alarm"'
+    \\                              --where '. has error'  --where '!tags[*] = x'
     \\        --reason <N>        Exact reason code (disconnect)
     \\
     \\OUTPUT:
-    \\    -f, --fields <F,...>    Only show these fields (projection)
+    \\    -f, --fields <F,...>    Only show these fields (projection). A field may be
+    \\                            a path into a JSON field, e.g. payload_json.temp,
+    \\                            payload_json.sensors[*].id, payload_json.tags.#
     \\    -o, --output <FMT>      text (default), list, table, json, or ndjson
     \\                            list  = one field per line, blank line between records
     \\                            table = column-aligned rows with a header
     \\                            (list/table mirror PowerShell's Format-List/-Table)
     \\        --format <TMPL>     Custom line template, e.g. '{timestamp} {topic} {payload}'
     \\                            {field} is replaced by that field's value; {payload}
-    \\                            yields the decoded payload. Overrides --output.
+    \\                            yields the decoded payload; paths work too, e.g.
+    \\                            {payload_json.device.id}. Overrides --output.
     \\
     \\SELECTION & ORDER:
     \\    -n, --head <N>          Keep only the first N matches (after sorting)
@@ -340,3 +368,58 @@ pub const usage =
     \\    2  usage / argument error
     \\
 ;
+
+// --- Tests -------------------------------------------------------------------
+
+const testing = std.testing;
+
+fn parseArgs(arena: std.mem.Allocator, args: []const [:0]const u8) !Result {
+    var argv: std.ArrayList([:0]const u8) = .empty;
+    try argv.append(arena, "mqtt-log");
+    try argv.appendSlice(arena, args);
+    return parse(arena, argv.items, 0);
+}
+
+test "--where is repeatable and keeps each condition in order" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const r = try parseArgs(arena_state.allocator(), &.{ "--where", "temp > 20", "--where", "tags[*] = \"alarm\"" });
+    const opts = r.ok;
+    try testing.expectEqual(@as(usize, 2), opts.wheres.len);
+    try testing.expectEqualStrings("temp > 20", opts.wheres[0].raw);
+    try testing.expectEqual(where.Op.gt, opts.wheres[0].op);
+    try testing.expectEqualStrings("tags[*] = \"alarm\"", opts.wheres[1].raw);
+    try testing.expectEqual(where.Op.eq, opts.wheres[1].op);
+}
+
+test "--where=VALUE splits at the first '='" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const opts = (try parseArgs(arena_state.allocator(), &.{"--where=a=1"})).ok;
+    try testing.expectEqual(@as(usize, 1), opts.wheres.len);
+    try testing.expectEqualStrings("a=1", opts.wheres[0].raw);
+    try testing.expectEqual(where.Op.eq, opts.wheres[0].op);
+    try testing.expectEqual(@as(i64, 1), opts.wheres[0].value.integer);
+}
+
+test "--where reports invalid conditions and a missing value" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expectEqualStrings(
+        "invalid --where 'temp >': missing value after '>'",
+        (try parseArgs(arena, &.{ "--where", "temp >" })).err,
+    );
+    try testing.expectEqualStrings(
+        "invalid --where 'error': missing operator (use '. has KEY' to test that a key exists)",
+        (try parseArgs(arena, &.{ "--where", "error" })).err,
+    );
+    try testing.expectEqualStrings("missing value for --where", (try parseArgs(arena, &.{"--where"})).err);
+}
+
+test "no --where leaves the condition list empty" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const opts = (try parseArgs(arena_state.allocator(), &.{ "--topic", "a/b" })).ok;
+    try testing.expectEqual(@as(usize, 0), opts.wheres.len);
+}
