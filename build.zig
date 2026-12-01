@@ -48,7 +48,12 @@ pub fn build(b: *std.Build) void {
 
     // Let `zig build run -- <args>` drive the CLI during development.
     const run_cli = b.addRunArtifact(cli);
-    if (b.args) |args| run_cli.addArgs(args);
+    // Zig 0.17 replaced `b.args` with `Run.addPassthruArgs`; support both.
+    if (comptime @hasDecl(std.Build.Step.Run, "addPassthruArgs")) {
+        run_cli.addPassthruArgs();
+    } else if (b.args) |args| {
+        run_cli.addArgs(args);
+    }
     const run_step = b.step("run", "Build and run the mqtt-log CLI");
     run_step.dependOn(&run_cli.step);
 
@@ -181,7 +186,7 @@ fn addCli(
 
 /// Build the plugin as a dynamic library against the given mosquitto headers.
 /// C sources, include paths and libc linking are configured on the module, as
-/// required by the Zig 0.16 build API.
+/// required by the Zig 0.16+ build API.
 fn addPlugin(
     b: *std.Build,
     resolved_target: std.Build.ResolvedTarget,

@@ -23,13 +23,24 @@ permissions:
 
 jobs:
   unit-tests:
-    name: Unit tests (CLI)
+    name: Unit tests (CLI, zig ${{ matrix.zig }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # "minimum" = build.zig.zon's minimum_zig_version; keep the newest
+        # supported release here too so both ends of the range stay green.
+        zig: [minimum, 0.17.0]
     steps:
       - uses: actions/checkout@v7
-      - name: Read Zig version
+      - name: Resolve Zig version
         id: zig
-        run: echo "version=$(sed -n 's/.*minimum_zig_version = "\([^"]*\)".*/\1/p' build.zig.zon)" >> "$GITHUB_OUTPUT"
+        run: |
+          if [ "${{ matrix.zig }}" = "minimum" ]; then
+            echo "version=$(sed -n 's/.*minimum_zig_version = "\([^"]*\)".*/\1/p' build.zig.zon)" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=${{ matrix.zig }}" >> "$GITHUB_OUTPUT"
+          fi
       - uses: mlugg/setup-zig@v2
         with:
           version: ${{ steps.zig.outputs.version }}
@@ -37,13 +48,24 @@ jobs:
         run: zig build test --summary all
 
   build-all:
-    name: Cross-compile all architectures
+    name: Cross-compile all architectures (zig ${{ matrix.zig }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # "minimum" = build.zig.zon's minimum_zig_version; keep the newest
+        # supported release here too so both ends of the range stay green.
+        zig: [minimum, 0.17.0]
     steps:
       - uses: actions/checkout@v7
-      - name: Read Zig version
+      - name: Resolve Zig version
         id: zig
-        run: echo "version=$(sed -n 's/.*minimum_zig_version = "\([^"]*\)".*/\1/p' build.zig.zon)" >> "$GITHUB_OUTPUT"
+        run: |
+          if [ "${{ matrix.zig }}" = "minimum" ]; then
+            echo "version=$(sed -n 's/.*minimum_zig_version = "\([^"]*\)".*/\1/p' build.zig.zon)" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=${{ matrix.zig }}" >> "$GITHUB_OUTPUT"
+          fi
       - uses: mlugg/setup-zig@v2
         with:
           version: ${{ steps.zig.outputs.version }}
@@ -56,7 +78,7 @@ jobs:
           file zig-out/dist/*
       - uses: actions/upload-artifact@v7
         with:
-          name: dist
+          name: dist-zig-${{ matrix.zig }}
           path: zig-out/dist/
           if-no-files-found: error
 
